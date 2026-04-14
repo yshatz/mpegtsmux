@@ -59,4 +59,7 @@ Added two more caps: application/x-arib-subtitles according to ARIB-B24 standard
 and application/x-arib-data according to ARIB-B40. We do not actually have 
 an encoder for this, but we can pass through live streams.
 
+### Allocate buffers from pool
 
+Since mpegtsmux allocates lots of small buffers of the same size 
+we use buffer pool. 

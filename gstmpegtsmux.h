@@ -95,6 +95,7 @@ struct GstMpegTsMux {
   gint64 pcr_rate_num;
   gint64 pcr_rate_den;
   GstAdapter *adapter;
+  GstBufferPool *pool;
 };
 
 struct GstMpegTsMuxClass {

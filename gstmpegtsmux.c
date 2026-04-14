@@ -274,10 +274,18 @@ exit:
 /* GstBaseTsMux implementation */
 
 static void
-gst_mpeg_ts_mux_allocate_packet (GstBaseTsMux * mux, GstBuffer ** buffer)
+gst_mpeg_ts_mux_allocate_packet (GstBaseTsMux * baseTsMux, GstBuffer ** buffer)
 {
-  ((GstBaseTsMuxClass *) parent_class)->allocate_packet (mux, buffer);
+  GstBuffer *buf;
+  GstMpegTsMux *mux = GST_MPEG_TS_MUX (baseTsMux);
+  if (mux->pool) {
+    if (gst_buffer_pool_acquire_buffer (mux->pool, &buf, NULL) == GST_FLOW_OK) {
+      *buffer = buf;
+      return;
+    }
+  }
 
+  ((GstBaseTsMuxClass *) parent_class)->allocate_packet (baseTsMux, buffer);
   gst_buffer_set_size (*buffer, GST_BASE_TS_MUX_NORMAL_PACKET_LENGTH);
 }
 
@@ -373,6 +381,12 @@ gst_mpeg_ts_mux_dispose (GObject * object)
     mux->adapter = NULL;
   }
 
+  if (mux->pool) {
+    gst_buffer_pool_set_active (mux->pool, FALSE);
+    g_object_unref (mux->pool);
+    mux->pool = NULL;
+  }
+
   GST_CALL_PARENT (G_OBJECT_CLASS, dispose, (object));
 }
 
@@ -420,6 +434,13 @@ gst_mpeg_ts_mux_class_init (GstMpegTsMuxClass * klass)
 static void
 gst_mpeg_ts_mux_init (GstMpegTsMux * mux)
 {
+  GstStructure *pool_config;
   mux->m2ts_mode = MPEGTSMUX_DEFAULT_M2TS;
   mux->adapter = gst_adapter_new ();
+  mux->pool = gst_buffer_pool_new ();
+  pool_config = gst_buffer_pool_get_config (mux->pool);
+  gst_buffer_pool_config_set_params (pool_config, NULL,
+      GST_BASE_TS_MUX_NORMAL_PACKET_LENGTH, 20, 0);
+  gst_buffer_pool_set_config (mux->pool, pool_config);
+  gst_buffer_pool_set_active (mux->pool, TRUE);
 }

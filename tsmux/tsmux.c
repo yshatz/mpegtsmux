@@ -384,9 +384,9 @@ tsmux_add_mpegts_si_section (TsMux * mux, GstMpegtsSection * section)
 void
 tsmux_set_tdt_interval (TsMux * mux, guint freq)
 {
-    g_return_if_fail (mux != NULL);
+  g_return_if_fail (mux != NULL);
 
-    mux->tdt_interval = freq;
+  mux->tdt_interval = freq;
 }
 
 /**
@@ -400,9 +400,9 @@ tsmux_set_tdt_interval (TsMux * mux, guint freq)
 guint
 tsmux_get_tdt_interval (TsMux * mux)
 {
-    g_return_val_if_fail (mux != NULL, 0);
+  g_return_val_if_fail (mux != NULL, 0);
 
-    return mux->tdt_interval;
+  return mux->tdt_interval;
 }
 
 /**
