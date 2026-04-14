@@ -704,7 +704,7 @@ tsmux_program_add_stream (TsMuxProgram * program, TsMuxStream * stream)
  *
  * Set @stream as the PCR stream for @program, overwriting the previously
  * configured PCR stream. When @stream is NULL, program will have no PCR stream
- * configured.
+ * configured. Also sets PCR PID to be equal to PID of PCR stream.
  */
 void
 tsmux_program_set_pcr_stream (TsMuxProgram * program, TsMuxStream * stream)
@@ -720,6 +720,7 @@ tsmux_program_set_pcr_stream (TsMuxProgram * program, TsMuxStream * stream)
   if (stream)
     tsmux_stream_pcr_ref (stream);
   program->pcr_stream = stream;
+  program->pcr_pid = stream->pi.pid;
 
   program->pmt_changed = TRUE;
 }
@@ -731,12 +732,20 @@ tsmux_program_set_pcr_stream (TsMuxProgram * program, TsMuxStream * stream)
  *
  * Set @pid as the PCR PID for @program, overwriting the previously
  * configured PCR PID. When pid == 0, program will have no PCR PID configured.
+ * If PCR stream was set before and its PID is different, PCR stream becomes NULL
  */
 void
 tsmux_program_set_pcr_pid (TsMuxProgram * program, guint16 pid)
 {
   g_return_if_fail (program != NULL);
 
+  if (program->pcr_pid == pid)
+    return;
+
+  if (program->pcr_stream && program->pcr_stream->pi.pid != pid) {
+    tsmux_stream_pcr_unref (program->pcr_stream);
+    program->pcr_stream = NULL;
+  }
   program->pcr_pid = pid;
   program->pmt_changed = TRUE;
 }

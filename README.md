@@ -63,3 +63,23 @@ an encoder for this, but we can pass through live streams.
 
 Since mpegtsmux allocates lots of small buffers of the same size 
 we use buffer pool. 
+
+### Change PCR PID and PCR stream in sync with each other
+In mpegtsmux user has two ways to set PCR stream via program map.
+
+One could specify `PCR_1=500` and set PCR PID, or 
+or specify `PCR_1=sink_500` and set PCR stream. This leads to 
+two different paths the code takes.
+
+In one case PCR was injected to output stream by `tsmux_write_stream_packet`.
+In another case PCR was injected to output stream by `tsmux_packet_out`, sometimes recursively.
+
+This was probably unintentional. While both paths work, recursive tsmux_packet_out 
+had at least one bug, possibly more. 
+ 
+Fix: when user sets `PCR_1=sink_500`, set PID as well.
+When user sets `PCR_1=500`, set PCR stream during stream creation.
+This way we always have both PID and stream set.
+
+
+

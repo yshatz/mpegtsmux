@@ -1239,11 +1239,13 @@ gst_base_ts_mux_create_pad_stream (GstBaseTsMux * mux, GstPad * pad,
   /* Check for user-specified PCR PID */
   prop_name = g_strdup_printf ("PCR_%d", ts_pad->prog->pgm_number);
   guint16 pcr_pid = get_pmt_pcr_pid (mux, prop_name);
-  if (pcr_pid) {
+  if (pcr_pid == ts_pad->stream->pi.pid) {
     GST_DEBUG_OBJECT (mux, "User specified PID %d as PCR for "
         "program (prog_id = %d)", pcr_pid, ts_pad->prog->pgm_number);
-    tsmux_program_set_pcr_pid (ts_pad->prog, pcr_pid);
+    tsmux_program_set_pcr_stream (ts_pad->prog, ts_pad->stream);
     goto have_pcr_pid;
+  } else if (pcr_pid) {
+    tsmux_program_set_pcr_pid (ts_pad->prog, pcr_pid);
   }
 
   gchar *pcr_sink_name = get_pmt_pcr_sink (mux, prop_name);
