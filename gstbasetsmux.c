@@ -76,7 +76,6 @@
 #include <gst/video/video.h>
 #include <gst/mpegts/mpegts.h>
 #include <gst/pbutils/pbutils.h>
-#include <gst/videoparsers/gstjpeg2000parse.h>
 #include <gst/video/video-color.h>
 #include <gst/base/base.h>
 
@@ -102,6 +101,9 @@ enum
   PAD_PROP_STREAM_NUMBER,
 };
 
+/* copied from ./subprojects/gst-plugins-bad/gst/videoparsers/gstjpeg2000parse.h */
+#define GST_JPEG2000_PARSE_PROFILE_NONE 0x0000 /** no profile -  defined in 15444-1 */
+#define GST_JPEG2000_PARSE_PROFILE_BC_SINGLE   0x0100 /** Single Tile Broadcast profile - defined in 15444-1 AMD3 */
 
 /* Internals */
 

@@ -273,6 +273,8 @@ gboolean 	tsmux_stream_get_data 		(TsMuxStream *stream, guint8 *buf, guint len);
 gint64 	tsmux_stream_get_pts 		(TsMuxStream *stream);
 gint64 	tsmux_stream_get_dts 		(TsMuxStream *stream);
 
+#define DRF_ID_ID3        0x49443320
+
 G_END_DECLS
 
 #endif
