@@ -52,3 +52,11 @@ Fix: we use long multiplication
 ### Send valid JPEG XS descriptor depending on video info
 
 Fill level and sublevel of JPEG XS descriptor as this is required by some receivers.
+
+### Support Arib subtitles (ARIB-B24) and Arib data (ARIB-B40) streams
+
+Added two more caps: application/x-arib-subtitles according to ARIB-B24 standard
+and application/x-arib-data according to ARIB-B40. We do not actually have 
+an encoder for this, but we can pass through live streams.
+
+
