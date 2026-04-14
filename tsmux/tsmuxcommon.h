@@ -113,6 +113,9 @@ G_BEGIN_DECLS
 #define TSMUX_DEFAULT_SCTE_35_NULL_INTERVAL (TSMUX_CLOCK_FREQ * 300)
 /* Bitrate (bits per second) */
 #define TSMUX_DEFAULT_BITRATE      0
+/* buffering offset for the PCR - this is the amount 'in advance' of the stream that the PCR sits.
+   by default 0.25s */
+#define TSMUX_DEFAULT_PCR_OFFSET (TSMUX_CLOCK_FREQ / 4)
 
 typedef struct TsMuxPacketInfo TsMuxPacketInfo;
 typedef struct TsMuxProgram TsMuxProgram;
@@ -125,12 +128,20 @@ struct TsMuxPacketInfo {
 
   gboolean packet_start_unit_indicator;
 
+  /* total payload bytes */
+  guint total_payload;
   /* payload bytes available
    * (including PES header if applicable) */
   guint stream_avail;
 
   /* optional PCR */
   guint64 pcr;
+
+  /* padding needed for this packet*/
+  guint total_padding;
+
+  /* padding already done in this packet*/
+  guint current_padding;
 
   /* following not really actively used */
 

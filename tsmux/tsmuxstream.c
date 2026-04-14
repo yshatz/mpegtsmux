@@ -91,6 +91,7 @@ struct TsMuxStreamBuffer
   /* PTS & DTS associated with the contents of this buffer */
   gint64 pts;
   gint64 dts;
+  gint64 target_pcr;
 
   gboolean pts_dts_consumed;
 
@@ -134,6 +135,7 @@ tsmux_stream_new (guint16 pid, guint stream_type, guint stream_number)
   stream->cur_pes_payload_size = 0;
   stream->pes_bytes_written = 0;
   stream->pmt_index = -1;
+  stream->n_bytes = 0;
 
   switch (stream_type) {
     case TSMUX_ST_VIDEO_MPEG1:
@@ -299,9 +301,9 @@ tsmux_stream_new (guint16 pid, guint stream_type, guint stream_number)
 
   stream->last_pts = GST_CLOCK_STIME_NONE;
   stream->last_dts = GST_CLOCK_STIME_NONE;
+  stream->last_target_pcr = GST_CLOCK_TIME_NONE;
 
   stream->pcr_ref = 0;
-  stream->next_pcr = -1;
 
   stream->get_es_descrs = tsmux_stream_get_es_descrs_default;
   stream->get_es_descrs_data = NULL;
@@ -894,7 +896,7 @@ j2k_descriptor (TsMuxStream * stream)
  */
 void
 tsmux_stream_add_data (TsMuxStream * stream, guint8 * data, guint len,
-    void *user_data, gint64 pts, gint64 dts, gboolean random_access)
+    void *user_data, gint64 pts, gint64 dts, gint64 target_pcr, gboolean random_access)
 {
   TsMuxStreamBuffer *packet;
 
@@ -908,11 +910,13 @@ tsmux_stream_add_data (TsMuxStream * stream, guint8 * data, guint len,
 
   packet->pts = pts;
   packet->dts = dts;
+  packet->target_pcr = target_pcr;
   packet->pts_dts_consumed = FALSE;
 
   if (stream->bytes_avail == 0) {
     stream->last_pts = pts;
     stream->last_dts = dts;
+    stream->last_target_pcr = target_pcr;
   }
 
   stream->bytes_avail += len;
@@ -1218,4 +1222,23 @@ tsmux_stream_get_dts (TsMuxStream * stream)
   g_return_val_if_fail (stream != NULL, GST_CLOCK_STIME_NONE);
 
   return stream->last_dts;
+}
+
+gint64
+tsmux_stream_get_target_pcr (TsMuxStream * stream)
+{
+  g_return_val_if_fail (stream != NULL, GST_CLOCK_STIME_NONE);
+  if (stream->last_target_pcr != GST_CLOCK_STIME_NONE)
+    return stream->last_target_pcr;
+  else if (stream->last_dts != GST_CLOCK_STIME_NONE)
+    return stream->last_dts;
+  else
+    return stream->last_pts;
+}
+
+size_t tsmux_stream_estimate_full_packet_size(size_t buf_size)
+{
+  size_t estimate_headers = 20;
+  size_t num_packets = (buf_size + estimate_headers + TSMUX_PAYLOAD_LENGTH - 1) / TSMUX_PAYLOAD_LENGTH;
+  return TSMUX_PACKET_LENGTH * num_packets;
 }

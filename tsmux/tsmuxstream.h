@@ -204,13 +204,13 @@ struct TsMuxStream {
   /* last ts written, or maybe next one ... ?! */
   gint64 last_dts;
   gint64 last_pts;
+  gint64 last_target_pcr;
 
   gint64 first_ts;
 
   /* count of programs using this as PCR */
   gint   pcr_ref;
   /* Next time PCR should be written */
-  gint64 next_pcr;
 
   /* audio parameters for stream
    * (used in stream descriptor) */
@@ -238,6 +238,7 @@ struct TsMuxStream {
 
   /* PMT descriptor for the stream */
   GstMpegtsDescriptor *pmt_descriptor;
+  guint64 n_bytes;
 };
 
 /* stream management */
@@ -256,7 +257,7 @@ void 		tsmux_stream_set_get_es_descriptors_func 	(TsMuxStream *stream,
 /* Add a new buffer to the pool of available bytes. If pts or dts are not -1, they
  * indicate the PTS or DTS of the first access unit within this packet */
 void 		tsmux_stream_add_data 		(TsMuxStream *stream, guint8 *data, guint len,
-       						 void *user_data, gint64 pts, gint64 dts,
+       						 void *user_data, gint64 pts, gint64 dts, gint64 target_pcr,
                                                  gboolean random_access);
 
 void 		tsmux_stream_pcr_ref 		(TsMuxStream *stream);
@@ -274,6 +275,9 @@ gboolean 	tsmux_stream_get_data 		(TsMuxStream *stream, guint8 *buf, guint len);
 
 gint64 	tsmux_stream_get_pts 		(TsMuxStream *stream);
 gint64 	tsmux_stream_get_dts 		(TsMuxStream *stream);
+gint64 	tsmux_stream_get_target_pcr 		(TsMuxStream *stream);
+
+size_t tsmux_stream_estimate_full_packet_size(size_t buf_size);
 
 #define DRF_ID_ID3        0x49443320
 

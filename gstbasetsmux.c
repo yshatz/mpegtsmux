@@ -95,10 +95,20 @@ G_DEFINE_TYPE (GstBaseTsMuxPad, gst_base_ts_mux_pad, GST_TYPE_AGGREGATOR_PAD);
 
 #define DEFAULT_PAD_STREAM_NUMBER 0
 
+#define DEFAULT_PCR_OFFSET 300
+#define MIN_PCR_OFFSET 100
+#define MAX_PCR_OFFSET 2000
+#define PCR_OFFSET_RESERVE (50*GST_MSECOND)
+
+#define BITRATE_START (3*GST_SECOND)
+#define BITRATE_PERIOD (3*GST_SECOND)
+
 enum
 {
   PAD_PROP_0,
   PAD_PROP_STREAM_NUMBER,
+  PAD_PROP_PCR_OFFSET,
+  PAD_PROP_SPREAD_BITRATE,
 };
 
 /* copied from ./subprojects/gst-plugins-bad/gst/videoparsers/gstjpeg2000parse.h */
@@ -185,6 +195,13 @@ gst_base_ts_mux_pad_set_property (GObject * object, guint prop_id,
     case PAD_PROP_STREAM_NUMBER:
       ts_pad->stream_number = g_value_get_int (value);
       break;
+    case PAD_PROP_SPREAD_BITRATE:
+      ts_pad->spread_bitrate = g_value_get_boolean (value);
+      break;
+    case PAD_PROP_PCR_OFFSET:
+      ts_pad->initial_pcr_offset = g_value_get_uint (value) * GST_MSECOND;
+      ts_pad->current_pcr_offset = ts_pad->initial_pcr_offset;
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -200,6 +217,12 @@ gst_base_ts_mux_pad_get_property (GObject * object, guint prop_id,
   switch (prop_id) {
     case PAD_PROP_STREAM_NUMBER:
       g_value_set_int (value, ts_pad->stream_number);
+      break;
+    case PAD_PROP_SPREAD_BITRATE:
+      g_value_set_boolean (value, ts_pad->spread_bitrate);
+      break;
+    case PAD_PROP_PCR_OFFSET:
+      g_value_set_uint (value, ts_pad->initial_pcr_offset / GST_MSECOND);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -238,11 +261,37 @@ gst_base_ts_mux_pad_class_init (GstBaseTsMuxPadClass * klass)
           "stream number", 0x0, 0x1F, DEFAULT_PAD_STREAM_NUMBER,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
+  g_object_class_install_property (gobject_class, PAD_PROP_SPREAD_BITRATE,
+      g_param_spec_boolean ("spread-bitrate",
+          "Spread elementary stream bitrate",
+          "When TRUE, flatten elementary stream to make it constant bitrate, "
+          "by spreading packets up and down muxed stream. "
+          "In this mode muxer will fit the same number of bits from this elementary stream into each second. "
+          "This leads to PTS of different elementary streams to diverge from each other. "
+          "When FALSE, stream behaves as in regular mpegtsmux - all PTS growing in sync, "
+          "but bitrate of elementary streams fluctuates", FALSE,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+  g_object_class_install_property (gobject_class, PAD_PROP_PCR_OFFSET,
+      g_param_spec_uint ("pcr-offset", "PTS offset relative to PCR (ms)",
+          "PTS offset relative to PCR. When spread-bitrate is TRUE, actual offset fluctuates from 50ms to double this value. "
+          "When spread-bitrate, actual offset is close to this value. "
+          "Recommended value with h264 encoder is the same as its vbv-bufsize or a bit higher.",
+          MIN_PCR_OFFSET, MAX_PCR_OFFSET, DEFAULT_PCR_OFFSET,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 }
 
 static void
 gst_base_ts_mux_pad_init (GstBaseTsMuxPad * vaggpad)
 {
+  vaggpad->spread_bitrate = FALSE;
+  vaggpad->initial_pcr_offset = DEFAULT_PCR_OFFSET * GST_MSECOND;
+  vaggpad->current_pcr_offset = vaggpad->initial_pcr_offset;
+  vaggpad->current_target_pcr = GST_CLOCK_TIME_NONE;
+  vaggpad->next_bitrate_measurement = GST_CLOCK_STIME_NONE;
+  vaggpad->total_bits = 0;
+  vaggpad->first_dts = GST_CLOCK_STIME_NONE;
+  vaggpad->current_bitrate = 0;
 }
 
 /* GstBaseTsMux */
@@ -272,6 +321,7 @@ enum
 #define CLOCK_FREQ (CLOCK_BASE * 10000) /* 90 kHz PTS clock */
 #define CLOCK_FREQ_SCR (CLOCK_FREQ * 300)       /* 27 MHz SCR clock */
 #define TS_MUX_CLOCK_BASE (TSMUX_CLOCK_FREQ * 10 * 360)
+#define MUX_CLOCK_BASE (GST_SECOND * 10 * 360)
 
 #define GSTTIME_TO_MPEGTIME(time) \
   (gst_util_uint64_scale (time, CLOCK_BASE, GST_MSECOND/10))
@@ -1348,6 +1398,130 @@ new_packet_common_init (GstBaseTsMux * mux, GstBuffer * buf, guint8 * data,
   }
 }
 
+/**
+ * Calculate elementary stream bitrate every now and then
+ * @param sink pad
+ * @param buffer size.
+ */
+static void
+gst_base_ts_mux_update_bitrate (GstBaseTsMux * mux, GstBaseTsMuxPad * pad,
+    size_t buf_size)
+{
+  /**
+   * Ignore first few seconds
+   */
+  if (pad->dts < BITRATE_START)
+    return;
+
+  if (pad->first_dts == GST_CLOCK_STIME_NONE) {
+    pad->first_dts = pad->dts;
+    pad->next_bitrate_measurement = pad->dts + BITRATE_PERIOD;
+  }
+
+                                                /**
+   * Once a second, calculate average
+   */
+  if (pad->dts >= pad->next_bitrate_measurement) {
+    pad->current_bitrate =
+        (double) pad->total_bits * GST_SECOND / (pad->dts - pad->first_dts);
+    GST_LOG_OBJECT (mux, "updated bitrate %f over %ld ms", pad->current_bitrate,
+        (pad->dts - pad->first_dts) / GST_MSECOND);
+    pad->next_bitrate_measurement += BITRATE_PERIOD;
+  }
+
+  pad->total_bits += buf_size * 8;
+}
+
+/**
+ * Calculate Target PCR based on bits received from elementary stream.
+ * If pad has no 'spread_bitrate' flag, PCR = DTS - const, so that PCR is behind DTS by the same amount
+ * If pad has 'spread_bitrate' then for every buffer we increment
+ * target PCR by buffer_size/bitrate,
+ * so that elementary stream bitrate in transport stream remains constant.
+ * We keep PCR between DTS-min_offset and DTS-max_offset,
+ * because PCR must always be behind DTS but not too far
+ *
+ * @return value of target PCR. This is used by tsmux, we expect end of the
+ * buffer to be at that position in the muxed stream.
+ */
+static guint64
+gst_base_ts_mux_calculate_pcr_offset (GstBaseTsMux * mux, GstBaseTsMuxPad * pad,
+    GstClockTime ts, guint64 buf_size)
+{
+  guint64 increment_ns;
+  GstClockTime new_target_pcr;
+  gint64 new_offset, min_offset, max_offset;
+
+  /**
+   * If spread_bitrate is false, or we don't know current bitrate yet,
+   * it works same as before: PCR = DTS - pcr_offset.
+   */
+  if (!pad->spread_bitrate || pad->current_bitrate == 0) {
+    return pad->initial_pcr_offset;
+  }
+
+                                                /**
+   * Increment target TS proportionally to buffer size,
+   * so that elementary stream bitrate is spread evenly
+   */
+  increment_ns = (guint64) (GST_SECOND * buf_size * 8 / pad->current_bitrate);
+  new_target_pcr = pad->current_target_pcr + increment_ns;
+
+  /*
+   * we expect target PCR to be behind DTS (because PTS >= DTS > PCR)
+   * and we don't want it to be too far behind as this requires larger receiver buffer
+   */
+  new_offset = GST_CLOCK_DIFF (new_target_pcr, ts);
+
+  min_offset = pad->initial_pcr_offset / 10;
+  if (min_offset < PCR_OFFSET_RESERVE)
+    min_offset = PCR_OFFSET_RESERVE;
+  max_offset = pad->initial_pcr_offset * 2 - min_offset;
+
+  GST_LOG_OBJECT (mux, "DTS-PCR on stream %d: %ld", pad->pid,
+      new_offset / GST_MSECOND);
+  if (new_offset < min_offset) {
+    GST_WARNING_OBJECT (mux,
+        "DTS-PCR too low: %ld. Either pcr_offset is too low or bitrate is too uneven",
+        new_offset / GST_MSECOND);
+    return min_offset;
+  } else if (new_offset > max_offset) {
+    GST_WARNING_OBJECT (mux,
+        "DTS-PCR too high: %ld. Either pcr_offset is too low or bitrate is too uneven",
+        new_offset / GST_MSECOND);
+    return max_offset;
+  }
+
+  return new_offset;
+}
+
+static GstClockTime
+gst_base_ts_mux_update_target_pcr (GstBaseTsMux * mux, GstBaseTsMuxPad * pad,
+    GstBuffer * buffer)
+{
+  GstClockTime ts;
+
+  ts = GST_BUFFER_DTS_OR_PTS (buffer);
+  if (ts == GST_CLOCK_TIME_NONE) {
+    return GST_CLOCK_TIME_NONE;
+  }
+  // avoid negative TS values
+  ts += MUX_CLOCK_BASE;
+
+  if (!pad->spread_bitrate) {
+    pad->current_target_pcr = ts - pad->current_pcr_offset;
+  } else {
+    guint64 full_size =
+        tsmux_stream_estimate_full_packet_size (gst_buffer_get_size (buffer));
+    pad->current_pcr_offset =
+        gst_base_ts_mux_calculate_pcr_offset (mux, pad, ts, full_size);
+    pad->current_target_pcr = ts - pad->current_pcr_offset;
+    gst_base_ts_mux_update_bitrate (mux, pad, full_size);
+  }
+
+  return pad->current_target_pcr;
+}
+
 static GstFlowReturn
 gst_base_ts_mux_push_packets (GstBaseTsMux * mux, gboolean force)
 {
@@ -1603,6 +1777,7 @@ gst_base_ts_mux_aggregate_buffer (GstBaseTsMux * mux,
   TsMuxProgram *prog;
   gint64 pts = GST_CLOCK_STIME_NONE;
   gint64 dts = GST_CLOCK_STIME_NONE;
+  gint64 mpeg_target_pcr = GST_CLOCK_TIME_NONE;
   gboolean delta = TRUE, header = FALSE;
   StreamData *stream_data;
   GstMpegtsSection *scte_section = NULL;
@@ -1611,6 +1786,7 @@ gst_base_ts_mux_aggregate_buffer (GstBaseTsMux * mux,
 
   if (buf && gst_buffer_get_size (buf) == 0
       && GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP)) {
+    gst_base_ts_mux_update_target_pcr (mux, best, buf);
     gst_buffer_unref (buf);
     return GST_FLOW_OK;
   }
@@ -1755,6 +1931,16 @@ gst_base_ts_mux_aggregate_buffer (GstBaseTsMux * mux,
     pts = dts;
   }
 
+  gst_base_ts_mux_update_target_pcr (mux, best, buf);
+
+  if (GST_CLOCK_TIME_IS_VALID (best->current_target_pcr)) {
+    mpeg_target_pcr =
+        (gint64) GSTTIMEDIFF_TO_MPEGTIME ((gint64) best->current_target_pcr -
+        (gint64) MUX_CLOCK_BASE);
+    GST_DEBUG_OBJECT (mux, "Buffer on %d has DTS %ld PTS %ld Target PCR %ld",
+        best->pid, dts / 90, pts / 90, mpeg_target_pcr / 90);
+  }
+
   if (best->stream->gst_stream_type == GST_STREAM_TYPE_VIDEO) {
     delta = GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_DELTA_UNIT);
     header = GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_HEADER);
@@ -1765,15 +1951,22 @@ gst_base_ts_mux_aggregate_buffer (GstBaseTsMux * mux,
   if (gst_buffer_get_size (buf) > 0) {
     stream_data = stream_data_new (buf);
     tsmux_stream_add_data (best->stream, stream_data->map_info.data,
-        stream_data->map_info.size, stream_data, pts, dts, !delta);
+        stream_data->map_info.size, stream_data, pts, dts, mpeg_target_pcr,
+        !delta);
   }
 
   /* outgoing ts follows ts of PCR program stream */
-  if (prog->pcr_stream == best->stream) {
+  if (prog->pcr_stream == best->stream || prog->pcr_stream == NULL) {
     /* prefer DTS if present for PCR as it should be monotone */
-    mux->last_ts =
-        GST_CLOCK_TIME_IS_VALID (GST_BUFFER_DTS (buf)) ?
-        GST_BUFFER_DTS (buf) : GST_BUFFER_PTS (buf);
+    guint64 new_ts = GST_BUFFER_DTS_OR_PTS (buf);
+    if (new_ts != GST_CLOCK_TIME_NONE) {
+      new_ts += MUX_CLOCK_BASE;
+      /* If pcr_stream==null we use PTS/DTS of all streams.
+       * These are not guaranteed to be monotone, do not allow them to go back */
+      if (mux->last_ts == GST_CLOCK_TIME_NONE || new_ts > mux->last_ts) {
+        mux->last_ts = new_ts;
+      }
+    }
   }
 
   mux->is_delta = delta;
@@ -2294,6 +2487,7 @@ handle_scte35_section (GstBaseTsMux * mux, GstEvent * event,
 
     GST_OBJECT_LOCK (mux);
     GST_DEBUG_OBJECT (mux, "Storing SCTE section");
+
     mux->pending_scte35_sections =
         g_list_prepend (mux->pending_scte35_sections,
         gst_mpegts_section_new (mux->scte35_pid, section_data,
@@ -2304,8 +2498,8 @@ handle_scte35_section (GstBaseTsMux * mux, GstEvent * event,
   } else {
     GST_OBJECT_LOCK (mux);
     GST_DEBUG_OBJECT (mux, "Storing SCTE section");
-
     gst_mpegts_section_unref (section);
+
     mux->pending_scte35_sections =
         g_list_prepend (mux->pending_scte35_sections,
         gst_mpegts_section_from_scte_sit (sit, mux->scte35_pid));
@@ -2711,6 +2905,7 @@ gst_base_ts_mux_find_best_pad (GstAggregator * aggregator,
 {
   GstBaseTsMuxPad *best = NULL;
   GstClockTime best_ts = GST_CLOCK_TIME_NONE;
+  GstClockTime best_target_pcr = GST_CLOCK_TIME_NONE;
   GList *l;
 
   GST_OBJECT_LOCK (aggregator);
@@ -2720,6 +2915,7 @@ gst_base_ts_mux_find_best_pad (GstAggregator * aggregator,
     GstAggregatorPad *apad = GST_AGGREGATOR_PAD_CAST (tpad);
     GstBuffer *buffer;
     GstClockTime ts;
+    GstClockTime target_pcr;
 
     buffer = gst_aggregator_pad_peek_buffer (apad);
     if (!buffer) {
@@ -2731,18 +2927,30 @@ gst_base_ts_mux_find_best_pad (GstAggregator * aggregator,
       continue;
     }
 
+    /*
+     * Use Target PCR to choose the best buffer.
+     * Target PCR is calculated as TS - pcr_offset.
+     * pcr_offset is constant for regular streams, so this is the same as comparing TS.
+     * For streams with spread-bitrate flag pcr_offset is variable and follows stream bitrate,
+     * so that target_pcr grows proportionals to bytes written
+     * This allows us to spread buffers along transport stream
+     * to achieve near-constant bitrate on elementary streams.
+     */
     ts = GST_BUFFER_DTS_OR_PTS (buffer);
-    if (!GST_CLOCK_TIME_IS_VALID (ts)) {
-      GST_WARNING_OBJECT (apad, "Buffer has no timestamp: %" GST_PTR_FORMAT,
-          buffer);
-      best = tpad;
-      best_ts = ts;
-      gst_buffer_unref (buffer);
-      break;
+    target_pcr = ts;
+
+    /* add MUX_CLOCK_BASE because we hate negative values */
+    if (!GST_CLOCK_TIME_IS_VALID (target_pcr)) {
+      target_pcr = MUX_CLOCK_BASE;
+    } else {
+      target_pcr = target_pcr + MUX_CLOCK_BASE;
     }
 
-    if (!GST_CLOCK_TIME_IS_VALID (best_ts) || ts < best_ts) {
+    target_pcr -= tpad->current_pcr_offset;
+
+    if (!GST_CLOCK_TIME_IS_VALID (best_ts) || target_pcr < best_target_pcr) {
       best = tpad;
+      best_target_pcr = target_pcr;
       best_ts = ts;
     }
     gst_buffer_unref (buffer);
@@ -2750,6 +2958,7 @@ gst_base_ts_mux_find_best_pad (GstAggregator * aggregator,
 
   if (best) {
     gst_object_ref (best);
+    /* return TS of the best buffer to aggregator */
     if (best_time)
       *best_time = best_ts;
   }

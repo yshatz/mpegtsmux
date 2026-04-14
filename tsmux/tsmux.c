@@ -91,11 +91,6 @@
  * at which PCR should be calculated */
 #define PCR_BYTE_OFFSET 11
 
-/* HACK: We use a fixed buffering offset for the PCR at the moment -
- * this is the amount 'in advance' of the stream that the PCR sits.
- * 1/8 second atm */
-#define TSMUX_PCR_OFFSET (TSMUX_CLOCK_FREQ / 8)
-
 /* Base for all written PCR and DTS/PTS,
  * so we have some slack to go backwards */
 #define CLOCK_BASE (TSMUX_CLOCK_FREQ * 10 * 360)
@@ -106,8 +101,6 @@ static gboolean tsmux_write_tdt (TsMux * mux);
 static gboolean tsmux_write_scte_null (TsMux * mux, TsMuxProgram * program);
 static gint64 get_next_pcr (TsMux * mux, gint64 cur_ts);
 static gint64 get_current_pcr (TsMux * mux, gint64 cur_ts);
-static gint64 write_new_pcr (TsMux * mux, TsMuxStream * stream, gint64 cur_pcr,
-    gint64 next_pcr);
 static gboolean tsmux_write_ts_header (TsMux * mux, guint8 * buf,
     TsMuxPacketInfo * pi, guint stream_avail, guint * payload_len_out,
     guint * payload_offset_out);
@@ -914,8 +907,7 @@ tsmux_get_buffer (TsMux * mux, GstBuffer ** buf)
 }
 
 static gboolean
-tsmux_packet_out (TsMux * mux, GstBuffer * buf, gint64 pcr,
-    gboolean do_pcr_checks)
+tsmux_packet_out (TsMux * mux, GstBuffer * buf, gint64 pcr)
 {
   g_return_val_if_fail (buf, FALSE);
 
@@ -924,55 +916,8 @@ tsmux_packet_out (TsMux * mux, GstBuffer * buf, gint64 pcr,
     return TRUE;
   }
 
-  if (mux->bitrate && do_pcr_checks) {
-    GST_BUFFER_PTS (buf) =
-        gst_util_uint64_scale (mux->n_bytes * 8, GST_SECOND, mux->bitrate);
-
-    /* Check and insert a PCR observation for each program if needed,
-     * but only for programs that have written their SI at least once,
-     * so the stream starts with PAT/PMT */
-    if (mux->first_pcr_ts != G_MININT64) {
-      GList *cur;
-
-      for (cur = mux->programs; cur; cur = cur->next) {
-        TsMuxProgram *program = (TsMuxProgram *) cur->data;
-        TsMuxStream *stream = program->pcr_stream;
-        gint64 cur_pcr, next_pcr, new_pcr;
-
-        if (!program->wrote_si)
-          continue;
-
-        cur_pcr = get_current_pcr (mux, 0);
-        next_pcr = get_next_pcr (mux, 0);
-        new_pcr = write_new_pcr (mux, stream, cur_pcr, next_pcr);
-
-        if (new_pcr != -1) {
-          GstBuffer *pcr_buf = NULL;
-          GstMapInfo map;
-
-          if (!tsmux_get_buffer (mux, &pcr_buf)) {
-            goto error;
-          }
-
-          gst_buffer_map (pcr_buf, &map, GST_MAP_WRITE);
-          tsmux_write_ts_header (mux, map.data, &stream->pi, 0, NULL, NULL);
-          gst_buffer_unmap (pcr_buf, &map);
-
-          stream->pi.flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
-          if (!tsmux_packet_out (mux, pcr_buf, new_pcr, FALSE))
-            goto error;
-        }
-      }
-    }
-  }
-
   mux->n_bytes += gst_buffer_get_size (buf);
-
   return mux->write_func (buf, mux->write_func_data, pcr);
-
-error:
-  gst_buffer_unref (buf);
-  return FALSE;
 }
 
 /*
@@ -1292,7 +1237,7 @@ tsmux_section_write_packet (TsMux * mux, TsMuxSection * section)
     gst_buffer_unmap (buf, &map);
 
     /* Push the packet without PCR */
-    if (G_UNLIKELY (!tsmux_packet_out (mux, buf, -1, TRUE)))
+    if (G_UNLIKELY (!tsmux_packet_out (mux, buf, -1)))
       goto done;
 
     section->pi.stream_avail -= len;
@@ -1367,13 +1312,13 @@ tsmux_write_null_ts_header (guint8 * buf)
 }
 
 static gint64
-ts_to_pcr (gint64 ts)
+ts_to_pcr (TsMux * mux, gint64 ts)
 {
   if (ts == G_MININT64) {
     return 0;
   }
 
-  return (ts - TSMUX_PCR_OFFSET) * (TSMUX_SYS_CLOCK_FREQ / TSMUX_CLOCK_FREQ);
+  return ts * (TSMUX_SYS_CLOCK_FREQ / TSMUX_CLOCK_FREQ);
 }
 
 /* Calculate the PCR to write into the current packet */
@@ -1381,7 +1326,7 @@ static gint64
 get_current_pcr (TsMux * mux, gint64 cur_ts)
 {
   if (!mux->bitrate)
-    return ts_to_pcr (cur_ts);
+    return ts_to_pcr (mux, cur_ts);
 
   if (mux->first_pcr_ts == G_MININT64) {
     g_assert (cur_ts != G_MININT64);
@@ -1389,7 +1334,7 @@ get_current_pcr (TsMux * mux, gint64 cur_ts)
     GST_DEBUG ("First PCR offset is %" G_GUINT64_FORMAT, cur_ts);
   }
 
-  return ts_to_pcr (mux->first_pcr_ts) +
+  return ts_to_pcr (mux, mux->first_pcr_ts) +
       gst_util_uint64_scale ((mux->n_bytes + PCR_BYTE_OFFSET) * 8,
       TSMUX_SYS_CLOCK_FREQ, mux->bitrate);
 }
@@ -1399,7 +1344,7 @@ static gint64
 get_next_pcr (TsMux * mux, gint64 cur_ts)
 {
   if (!mux->bitrate)
-    return ts_to_pcr (cur_ts);
+    return ts_to_pcr (mux, cur_ts);
 
   if (mux->first_pcr_ts == G_MININT64) {
     g_assert (cur_ts != G_MININT64);
@@ -1407,32 +1352,9 @@ get_next_pcr (TsMux * mux, gint64 cur_ts)
     GST_DEBUG ("First PCR offset is %" G_GUINT64_FORMAT, cur_ts);
   }
 
-  return ts_to_pcr (mux->first_pcr_ts) +
+  return ts_to_pcr (mux, mux->first_pcr_ts) +
       gst_util_uint64_scale ((mux->n_bytes + TSMUX_PACKET_LENGTH +
           PCR_BYTE_OFFSET) * 8, TSMUX_SYS_CLOCK_FREQ, mux->bitrate);
-}
-
-static gint64
-write_new_pcr (TsMux * mux, TsMuxStream * stream, gint64 cur_pcr,
-    gint64 next_pcr)
-{
-  if (stream->next_pcr == -1 || next_pcr > stream->next_pcr) {
-    stream->pi.flags |=
-        TSMUX_PACKET_FLAG_ADAPTATION | TSMUX_PACKET_FLAG_WRITE_PCR;
-    stream->pi.pcr = cur_pcr;
-
-    if (mux->bitrate && stream->next_pcr != -1 && cur_pcr >= stream->next_pcr) {
-      GST_WARNING ("Writing PCR %" G_GUINT64_FORMAT " missed the target %"
-          G_GUINT64_FORMAT " by %f ms", cur_pcr, stream->next_pcr,
-          (double) (cur_pcr - stream->next_pcr) / 27000.0);
-    }
-    /* Next PCR deadline is now plus the scheduled interval */
-    stream->next_pcr = cur_pcr + mux->pcr_interval * 300;
-  } else {
-    cur_pcr = -1;
-  }
-
-  return cur_pcr;
 }
 
 static gboolean
@@ -1560,87 +1482,64 @@ rewrite_si (TsMux * mux, gint64 cur_ts)
 }
 
 static gboolean
-pad_stream (TsMux * mux, TsMuxStream * stream, gint64 cur_ts)
+pad_stream (TsMux * mux, TsMuxStream * stream, guint64 cur_ts)
 {
-  guint64 bitrate;
   GstBuffer *buf = NULL;
   GstMapInfo map;
-  gboolean ret = TRUE;
-  GstClockTimeDiff diff;
+  guint new_padding;
+  guint stream_done;
   guint64 start_n_bytes;
+  TsMuxPacketInfo *pi = &stream->pi;
 
-  if (!mux->bitrate)
+  if (pi->current_padding >= pi->total_padding)
     goto done;
 
-  if (!GST_CLOCK_STIME_IS_VALID (cur_ts))
-    goto done;
+  stream_done = pi->total_payload - pi->stream_avail + TSMUX_PAYLOAD_LENGTH;
+  if (stream_done >= pi->total_payload)
+    new_padding = pi->total_padding;
+  else
+    new_padding = (guint64) pi->total_padding * stream_done / pi->total_payload;
 
-  if (!GST_CLOCK_STIME_IS_VALID (stream->first_ts))
-    stream->first_ts = cur_ts;
-
-  diff = GST_CLOCK_DIFF (stream->first_ts, cur_ts);
-  if (diff == 0)
-    goto done;
-
-  ret = FALSE;
+  GST_LOG ("total padding %d cur %d new %d avail %d of %d",
+      pi->total_padding, pi->current_padding, new_padding, pi->stream_avail,
+      pi->total_payload);
   start_n_bytes = mux->n_bytes;
-  do {
-    GST_LOG ("Transport stream bitrate: %" G_GUINT64_FORMAT " over %"
-        G_GUINT64_FORMAT " bytes, duration %" GST_TIME_FORMAT,
-        gst_util_uint64_scale (mux->n_bytes * 8, TSMUX_CLOCK_FREQ, diff),
-        mux->n_bytes, GST_TIME_ARGS (diff * GST_SECOND / TSMUX_CLOCK_FREQ));
 
-    /* calculate what the overall bitrate will be if we add 1 more packet */
-    bitrate =
-        gst_util_uint64_scale ((mux->n_bytes + TSMUX_PACKET_LENGTH) * 8,
-        TSMUX_CLOCK_FREQ, diff);
+  while (pi->current_padding + TSMUX_PACKET_LENGTH < new_padding) {
 
-    if (bitrate <= mux->bitrate) {
-      gint64 new_pcr;
+    if (!tsmux_get_buffer (mux, &buf))
+      goto err;
 
-      if (!tsmux_get_buffer (mux, &buf))
-        goto done;
-
-      if (!gst_buffer_map (buf, &map, GST_MAP_WRITE)) {
-        gst_buffer_unref (buf);
-        goto done;
-      }
-
-      new_pcr = write_new_pcr (mux, stream, get_current_pcr (mux, cur_ts),
-          get_next_pcr (mux, cur_ts));
-
-      gboolean pcr_checks = TRUE;
-      if (new_pcr != -1) {
-        GST_LOG ("Writing PCR-only packet on PID 0x%04x", stream->pi.pid);
-        tsmux_write_ts_header (mux, map.data, &stream->pi, 0, NULL, NULL);
-        pcr_checks = FALSE;
-      } else {
-        GST_LOG ("Writing null stuffing packet");
-        if (!rewrite_si (mux, cur_ts)) {
-          gst_buffer_unmap (buf, &map);
-          gst_buffer_unref (buf);
-          goto done;
-        }
-        tsmux_write_null_ts_header (map.data);
-        memset (map.data + TSMUX_HEADER_LENGTH, 0xFF, TSMUX_PAYLOAD_LENGTH);
-      }
-
-      gst_buffer_unmap (buf, &map);
-
-      stream->pi.flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
-      if (!tsmux_packet_out (mux, buf, new_pcr, pcr_checks))
-        goto done;
+    if (!gst_buffer_map (buf, &map, GST_MAP_WRITE)) {
+      gst_buffer_unref (buf);
+      goto err;
     }
-  } while (bitrate < mux->bitrate);
 
-  if (mux->n_bytes != start_n_bytes) {
-    GST_LOG ("Finished padding the mux");
+    GST_LOG ("Writing null stuffing packet");
+    if (!rewrite_si (mux, cur_ts)) {
+      gst_buffer_unmap (buf, &map);
+      gst_buffer_unref (buf);
+      goto err;
+    }
+
+    tsmux_write_null_ts_header (map.data);
+    memset (map.data + TSMUX_HEADER_LENGTH, 0xFF, TSMUX_PAYLOAD_LENGTH);
+
+    gst_buffer_unmap (buf, &map);
+
+    if (!tsmux_packet_out (mux, buf, -1))
+      goto err;
+
+    pi->current_padding += TSMUX_PACKET_LENGTH;
   }
 
-  ret = TRUE;
+  GST_LOG ("Padded muxer with %ld bytes", mux->n_bytes - start_n_bytes);
 
 done:
-  return ret;
+  return TRUE;
+
+err:
+  return FALSE;
 }
 
 static gint64
@@ -1650,6 +1549,15 @@ write_new_prog_pcr (TsMux * mux, TsMuxProgram * prog, gint64 cur_pcr)
     prog->pi.flags |=
         TSMUX_PACKET_FLAG_ADAPTATION | TSMUX_PACKET_FLAG_WRITE_PCR;
     prog->pi.pcr = cur_pcr;
+    prog->pi.pid = prog->pcr_pid;
+    if (prog->pcr_stream) {
+      prog->pcr_stream->pi.flags |=
+          TSMUX_PACKET_FLAG_ADAPTATION | TSMUX_PACKET_FLAG_WRITE_PCR;
+      prog->pcr_stream->pi.pcr = cur_pcr;
+      prog->pcr_stream->pi.pid = prog->pcr_pid;
+    } else {
+      prog->pi.stream_avail = 0;
+    }
 
     if (prog->next_pcr == -1)
       prog->next_pcr = cur_pcr + mux->pcr_interval * 300;
@@ -1663,12 +1571,51 @@ write_new_prog_pcr (TsMux * mux, TsMuxProgram * prog, gint64 cur_pcr)
 }
 
 /**
+ * Calculate how many bytes of zero-padding we need according to current timestamp
+ * @param mux muxer
+ * @param stream elementary stream
+ * @param cur_ts timestamp of current packet
+ * @param payload size of current packet
+ * @return
+ */
+static guint64
+tsmux_calculate_padding (TsMux * mux, TsMuxStream * stream, guint64 cur_ts,
+    guint payload)
+{
+  guint64 wanted_bytes;
+  GstClockTimeDiff diff;
+
+  if (!mux->bitrate)
+    return 0;
+
+  if (!GST_CLOCK_TIME_IS_VALID (cur_ts))
+    return 0;
+
+  if (!GST_CLOCK_STIME_IS_VALID (stream->first_ts))
+    stream->first_ts = cur_ts;
+
+  diff = GST_CLOCK_DIFF (stream->first_ts, cur_ts);
+
+  wanted_bytes =
+      gst_util_uint64_scale (mux->bitrate, diff, TSMUX_CLOCK_FREQ) / 8;
+
+  payload = tsmux_stream_estimate_full_packet_size (payload);
+
+  if (mux->n_bytes + payload + TSMUX_PACKET_LENGTH >= wanted_bytes)
+    return 0;
+  if (mux->n_bytes == 0)
+    return 0;
+
+  return gst_util_uint64_scale (wanted_bytes - mux->n_bytes - payload,
+      stream->n_bytes, mux->n_bytes);
+}
+
+/**
  * tsmux_write_stream_packet:
  * @mux: a #TsMux
  * @stream: a #TsMuxStream
  *
- * Write a packet of @stream.
- *
+ * Write a packet of @stream, mix with zero-padding NULL packets
  * Returns: TRUE if the packet could be written.
  */
 gboolean
@@ -1680,50 +1627,12 @@ tsmux_write_stream_packet (TsMux * mux, TsMuxStream * stream)
   gint64 new_pcr = -1;
   GstBuffer *buf = NULL;
   GstMapInfo map;
+  guint64 cur_ts = CLOCK_BASE;
 
   g_return_val_if_fail (mux != NULL, FALSE);
   g_return_val_if_fail (stream != NULL, FALSE);
 
-  if (tsmux_stream_is_pcr (stream) || stream->program->pcr_pid) {
-    gint64 cur_ts = CLOCK_BASE;
-    if (tsmux_stream_get_dts (stream) != G_MININT64)
-      cur_ts += tsmux_stream_get_dts (stream);
-    else
-      cur_ts += tsmux_stream_get_pts (stream);
-
-    if (!rewrite_si (mux, cur_ts))
-      goto fail;
-
-    if (!pad_stream (mux, stream, cur_ts))
-      goto fail;
-
-    new_pcr =
-        write_new_pcr (mux, stream, get_current_pcr (mux, cur_ts),
-        get_next_pcr (mux, cur_ts));
-
-    if (stream->program->pcr_pid) {
-      /* this should only enter block when time to send a PCR packet */
-      new_pcr = write_new_prog_pcr (mux, stream->program, get_current_pcr (mux,
-              cur_ts));
-      if (new_pcr != -1) {
-        if (!tsmux_get_buffer (mux, &buf))
-          return FALSE;
-
-        if (!gst_buffer_map (buf, &map, GST_MAP_WRITE))
-          goto fail_unmapped;
-
-        if (!tsmux_write_ts_header (mux, map.data, &stream->program->pi, 0,
-                NULL, NULL))
-          goto fail;
-
-        gst_buffer_unmap (buf, &map);
-        stream->program->pi.pid = stream->program->pcr_pid;
-        stream->program->pi.flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
-        if (!tsmux_packet_out (mux, buf, new_pcr, FALSE))
-          return FALSE;
-      }
-    }
-  }
+  cur_ts += tsmux_stream_get_target_pcr (stream);
 
   pi->packet_start_unit_indicator = tsmux_stream_at_pes_start (stream);
   if (pi->packet_start_unit_indicator) {
@@ -1732,8 +1641,71 @@ tsmux_write_stream_packet (TsMux * mux, TsMuxStream * stream)
       stream->dts += CLOCK_BASE;
     if (stream->pts != G_MININT64)
       stream->pts += CLOCK_BASE;
+
+    pi->stream_avail = tsmux_stream_bytes_avail (stream);
+    pi->total_payload = pi->stream_avail;
+    pi->total_padding =
+        tsmux_calculate_padding (mux, stream, cur_ts, pi->stream_avail);
+    pi->current_padding = 0;
+    GST_LOG
+        ("writing PES on stream %d target_pcr %ld pcr %ld size %d padding %d",
+        stream->pi.pid, ((gint64) (cur_ts - CLOCK_BASE)) / 90,
+        get_current_pcr (mux, cur_ts) / 27000 - 3600000, pi->total_payload,
+        pi->total_padding);
   }
+
+  if (!pad_stream (mux, stream, cur_ts))
+    goto fail;
+
+  if (stream->program->pcr_pid) {
+    TsMuxPacketInfo *pcr_pi;
+    if (!rewrite_si (mux, cur_ts))
+      goto fail;
+
+    /* write PCR on the correct PID (which may be another stream) */
+    new_pcr = write_new_prog_pcr (mux, stream->program,
+        get_next_pcr (mux, cur_ts));
+    /* Is it time to send a PCR packet on ANOTHER stream */
+    if (new_pcr != -1 && stream->pi.pid != stream->program->pcr_pid) {
+      if (!tsmux_get_buffer (mux, &buf))
+        return FALSE;
+
+      if (!gst_buffer_map (buf, &map, GST_MAP_WRITE)) {
+        goto fail_unmapped;
+      }
+
+      pcr_pi =
+          stream->program->pcr_stream ? &stream->program->
+          pcr_stream->pi : &stream->program->pi;
+
+      GST_DEBUG
+          ("Write PCR on another PID %d/%d: PCR %ld bytes %ld stream PCR %ld",
+          stream->pi.pid, pcr_pi->pid, new_pcr / 90 / 300, mux->n_bytes,
+          cur_ts / 90);
+
+      if (!tsmux_write_ts_header (mux, map.data, pcr_pi, 0, NULL, NULL))
+        goto fail;
+
+      gst_buffer_unmap (buf, &map);
+      if (!tsmux_packet_out (mux, buf, new_pcr))
+        return FALSE;
+
+      /* Reset all dynamic flags */
+      pcr_pi->flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
+      new_pcr = -1;
+    } else if (new_pcr != -1) {
+      GST_DEBUG ("Write PCR on this PID %d/%d: PCR %ld packets %ld",
+          stream->pi.pid, stream->pi.pid, new_pcr, mux->n_bytes / 188);
+    }
+  }
+  // update stream_avail as the current header requirement may have changed after padding
   pi->stream_avail = tsmux_stream_bytes_avail (stream);
+
+  if (pi->stream_avail < TSMUX_PAYLOAD_LENGTH) {
+    if (stream->pts < get_current_pcr (mux, cur_ts) / 300)
+      GST_WARNING ("stream %d PTS<PCR %ld<%ld", stream->pi.pid,
+          stream->pts / 90, get_current_pcr (mux, cur_ts) / 300 / 90);
+  }
 
   /* obtain buffer */
   if (!tsmux_get_buffer (mux, &buf))
@@ -1745,18 +1717,15 @@ tsmux_write_stream_packet (TsMux * mux, TsMuxStream * stream)
           &payload_offs))
     goto fail;
 
-
   if (!tsmux_stream_get_data (stream, map.data + payload_offs, payload_len))
     goto fail;
 
   gst_buffer_unmap (buf, &map);
 
-  GST_DEBUG ("Writing PES of size %d", (int) gst_buffer_get_size (buf));
-  res = tsmux_packet_out (mux, buf, new_pcr, TRUE);
-
+  res = tsmux_packet_out (mux, buf, new_pcr);
+  stream->n_bytes += gst_buffer_get_size (buf);
   /* Reset all dynamic flags */
-  stream->pi.flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
-  pi->packet_start_unit_indicator = FALSE;
+  pi->flags &= TSMUX_PACKET_FLAG_PES_FULL_HEADER;
 
   return res;
 

@@ -193,6 +193,8 @@ struct TsMux {
   guint8 pid_packet_counts[8192];
 
   gint64 first_pcr_ts;
+
+  guint pcr_offset;
 };
 
 /* create/free new muxer session */
@@ -216,6 +218,7 @@ void 		tsmux_program_set_pmt_pid (TsMuxProgram *program, guint16 pmt_pid);
 void 		tsmux_set_pmt_interval          (TsMuxProgram *program, guint interval);
 guint 		tsmux_get_pmt_interval   	(TsMuxProgram *program);
 void 		tsmux_resend_pmt                (TsMuxProgram *program);
+void        tsmux_resend_all_pmt (TsMux * mux);
 void            tsmux_program_set_scte35_pid    (TsMuxProgram *program, guint16 pid);
 guint16         tsmux_program_get_scte35_pid    (TsMuxProgram *program);
 void            tsmux_program_set_scte35_interval (TsMuxProgram *mux, guint interval);

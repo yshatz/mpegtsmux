@@ -111,6 +111,13 @@ struct _GstBaseTsMuxPad
   /* most recent DTS */
   gint64 dts;
 
+  /* Initial PCR offset from dts set by the user */
+  guint64 initial_pcr_offset;
+  /* most recent Target PCR */
+  GstClockTime current_target_pcr;
+  /* most recent Target PCR offset from dts */
+  guint current_pcr_offset;
+
   /* optional codec data available in the caps */
   GstBuffer *codec_data;
 
@@ -131,6 +138,14 @@ struct _GstBaseTsMuxPad
   gint bitrate;
   gint max_bitrate;
   gint stream_number;
+
+  gboolean spread_bitrate;
+
+  gint64 next_bitrate_measurement;
+  guint64 total_bits;
+  double current_bitrate;
+
+  gint64 first_dts;
 };
 
 struct _GstBaseTsMuxPadClass
