@@ -1000,6 +1000,11 @@ gst_base_ts_mux_create_or_update_stream (GstBaseTsMux * mux,
     ts_pad->prepare_func = gst_base_ts_mux_prepare_jpeg2000;
     ts_pad->prepare_data = private_data;
     ts_pad->free_func = gst_base_ts_mux_free_jpeg2000;
+  } else if (strcmp (mt, "application/x-arib-subtitles") == 0) {
+    // "only used internally" types are ugly, think of a better way
+    st = TSMUX_ST_PS_ARIB;
+  } else if (strcmp (mt, "application/x-arib-data") == 0) {
+    st = TSMUX_ST_PS_ARIB_DATA;
   } else {
     GstBaseTsMuxClass *klass = GST_BASE_TS_MUX_GET_CLASS (mux);
 
@@ -1016,7 +1021,10 @@ gst_base_ts_mux_create_or_update_stream (GstBaseTsMux * mux,
     goto error;
   }
 
-  if (ts_pad->stream && st != ts_pad->stream->internal_stream_type) {
+  // we do not allow to change stream type. Exception is when
+  // new type is our internal stream types which maps to TSMUX_ST_PRIVATE_DATA
+  if (ts_pad->stream && st != ts_pad->stream->stream_type
+      && ts_pad->stream->stream_type != TSMUX_ST_PRIVATE_DATA) {
     GST_ELEMENT_ERROR (mux, STREAM, MUX,
         ("Stream type change from %02x to %02x not supported",
             ts_pad->stream->internal_stream_type, st), NULL);

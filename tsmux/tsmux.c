@@ -1859,8 +1859,8 @@ tsmux_write_pat (TsMux * mux)
 static gboolean
 tsmux_write_tdt (TsMux * mux)
 {
-    return tsmux_send_section (mux,
-        gst_mpegts_section_from_tdt (gst_date_time_new_now_utc ()));
+  return tsmux_send_section (mux,
+      gst_mpegts_section_from_tdt (gst_date_time_new_now_utc ()));
 }
 
 static gboolean

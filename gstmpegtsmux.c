@@ -129,6 +129,8 @@ static GstStaticPadTemplate gst_mpeg_ts_mux_sink_factory =
         "channels = (int) [1, 255];"
         "audio/x-smpte-302m;"
         "subpicture/x-dvb; application/x-teletext; meta/x-klv, parsed=true;"
+        "application/x-arib-subtitles;"
+        "application/x-arib-data;"
         "meta/x-id3, parsed=true;"
         "meta/x-st-2038, alignment = (string) line;"
         "video/x-vp9;"
