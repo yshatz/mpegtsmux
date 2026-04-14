@@ -555,12 +555,45 @@ gst_base_ts_mux_jpegxs_descriptor (GstBaseTsMux * mux,
     jpegxs_descriptor->schar = schar;
   }
 
-  /* FIXME : Handle profile/level/sublevel once provided by caps. For now we are unrestricted */
-  jpegxs_descriptor->Ppih = 0;
-  jpegxs_descriptor->Plev = 0;
+  jpegxs_descriptor->Ppih = 0x4A40;
 
-  /* FIXME : Calculate max_buffer_size based on profile/level if specified */
-  jpegxs_descriptor->max_buffer_size = jpegxs_descriptor->brat / 160;
+  {
+    gint level, sublevel;
+    gint fps_n = GST_VIDEO_INFO_FPS_N (&video_info);
+    int bpp =
+        codestream_length / jpegxs_descriptor->horizontal_size /
+        jpegxs_descriptor->vertical_size;
+
+    if (bpp < 2)
+      sublevel = 0x3;
+    else if (bpp < 3)
+      sublevel = 0x4;
+    else if (bpp < 4)
+      sublevel = 0x6;
+    else if (bpp < 6)
+      sublevel = 0x8;
+    else
+      sublevel = 0;
+
+    if (jpegxs_descriptor->horizontal_size <= 1280) {
+      level = 0x0400;           //1k-1
+      jpegxs_descriptor->max_buffer_size = 84 * bpp / 160;
+    } else if (jpegxs_descriptor->horizontal_size <= 2048) {
+      level = 0x1000;           //2k-1
+      jpegxs_descriptor->max_buffer_size = 134 * bpp / 160;
+    } else if (jpegxs_descriptor->horizontal_size <= 4096 && fps_n <= 30) {
+      level = 0x2000;           //4k-1
+      jpegxs_descriptor->max_buffer_size = 267 * bpp / 160;
+    } else if (jpegxs_descriptor->horizontal_size <= 4096 && fps_n <= 60) {
+      level = 0x2400;           //4k-2
+      jpegxs_descriptor->max_buffer_size = 535 * bpp / 160;
+    } else {
+      level = 0;
+      jpegxs_descriptor->max_buffer_size = 1 + jpegxs_descriptor->brat / 160;
+    }
+
+    jpegxs_descriptor->Plev = level | sublevel;
+  }
 
   /* Hardcoded buffer_model_type of 2 accordingly to H.222.0 specification */
   jpegxs_descriptor->buffer_model_type = 2;
