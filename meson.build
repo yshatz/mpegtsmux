@@ -33,7 +33,8 @@ tsmux_sources = [
   'gstmpegtsmux.c',
   'gstatscmux.c',
   'tsmux/tsmux.c',
-  'tsmux/tsmuxstream.c'
+  'tsmux/tsmuxstream.c',
+  'tsmux/tdt-dvb-section.c'
 ]
 
 tsmux_headers = [
